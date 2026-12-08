@@ -151,7 +151,7 @@ const dcls = c => c && DC[c] ? 'dc-' + c : '';
 let tt; function toast(m) { const t = $('toast'); t.textContent = m; t.hidden = false; clearTimeout(tt); tt = setTimeout(() => t.hidden = true, 4500); }
 function errMsg(e) {
   const m = String(e?.message || e || '');
-  if (/無料プラン|FREEプラン|招待コード|ログインが必要|アカウントが/.test(m)) return m;
+  if (/無料プラン|FREEプラン|招待コード|ログインが必要|アカウントが|パートが見つかりません/.test(m)) return m;
   if (/row-level security|permission denied/i.test(m)) return 'この操作をする権限がありません。';
   if (/script_items_character_id_group_id_fkey/.test(m)) return '台本で使っている役は削除できません。';
   if (/duplicate key/.test(m) && /characters/.test(m)) return '同じ役名があります。';
@@ -176,7 +176,9 @@ async function loadMe() {
 /* 運営者にだけ数字が返る。ほかの人には何も返らない */
 async function loadStats() { try { const { data, error } = await sb.rpc('admin_stats'); ADMIN = !error && data ? data : null; } catch (e) { ADMIN = null; } }
 async function loadGroups() {
-  const rows = ok(await sb.from('group_members').select('role,groups(id,name,description,invite_code)').eq('user_id', U.id));
+  let r = await sb.from('group_members').select('role,groups(id,name,description,invite_code,kind)').eq('user_id', U.id);
+  if (r.error && /kind/.test(r.error.message || '')) r = await sb.from('group_members').select('role,groups(id,name,description,invite_code)').eq('user_id', U.id);
+  const rows = ok(r);
   GROUPS = rows.filter(r => r.groups).map(r => ({ ...r.groups, role: r.role })).sort((a, b) => a.name.localeCompare(b.name, 'ja'));
 }
 async function loadGroup(gid) {
@@ -233,12 +235,38 @@ function subscribe(gid) {
 function timeline(items) { let prev = 0, end = 0; const rows = items.map((x, i) => { const start = x.simultaneous && i ? prev : end; prev = start; end = Math.max(end, start + x.seconds); return { x, i, start }; }); return { rows, total: end }; }
 const total = () => D.scenes.reduce((n, s) => n + timeline(s.items).total, 0);
 const nameOf = uid => D.people[uid]?.display_name || '退会した人';
-const charOf = x => D.chars.find(c => c.id === x.character_id);
-const perfName = c => c && c.performer_id && D.members.some(m => m.user_id === c.performer_id) ? nameOf(c.performer_id) : '演者なし';
-/* 表記は「役名(アカウント名)」に統一 */
-const label = x => { const c = charOf(x); return c ? esc(c.name) + '(' + esc(perfName(c)) + ')' : x.kind === 'move' ? 'ト書き' : '役名なし'; };
+/* 作品の種類で呼び方を変える（play：演劇・映像 / music：歌・ダンス） */
+const TERMS = {
+  play: { kind: '演劇・映像', all: '全体の台本', script: '台本', role: '役名', roleName: '役名', roles: '登場人物', perf: '演者', line: 'セリフ', lineBody: 'セリフ本文', move: '動き', moveBody: '動き・立ち位置', moves: '動き/ト書き', stage: 'ト書き', stageLong: 'ト書き', scene: 'シーン', head: '場面', write: '台本を書く', q: ['「', '」'],
+    cue: '直前の相手のセリフ', memo: 'メモ（年齢・性格・口調など。全員に表示）', unnamed: n => `第${n}場`,
+    ph: '○出会い&#10;放課後の部室。&#10;部長「できた！」&#10;部長＆部員「せーの！」&#10;＊部長：布を取る', bph: '部長「できた！」&#10;＊部長：布を取る',
+    howto: '○で始まる行は場面の見出し<br>役名「セリフ」はセリフ<br>2人以上は 役名＆役名「セリフ」、みんなは 全員「セリフ」<br>＊役名：内容はその役の動き<br>それ以外の行はト書き' },
+  music: { kind: '歌・ダンス', all: '全体の歌割り', script: '歌詞', role: 'パート', roleName: 'パート名', roles: 'パート', perf: '担当', line: '歌詞', lineBody: '歌詞', move: '振り', moveBody: '振り・立ち位置', moves: '振り', stage: '全体', stageLong: '全体の振り・メモ', scene: '区切り', head: '区切り', write: '歌詞を書く', q: ['', ''],
+    cue: '直前のほかの人の歌詞', memo: 'メモ（声の高さ・歌い方など。全員に表示）', unnamed: n => `区切り${n}`,
+    ph: '○1番Aメロ&#10;みお「ひとりで歌うところ」&#10;みお＆春人「ハモるところ」&#10;全員「みんなで歌うところ」&#10;＊全員：右へ移動', bph: 'みお「歌詞」&#10;＊全員：右へ移動',
+    howto: '○で始まる行は区切りの見出し（Aメロ、サビ、曲名など）<br>パート「歌詞」は歌詞<br>2人以上は パート＆パート「歌詞」、みんなは 全員「歌詞」<br>＊パート：内容はそのパートの振り<br>それ以外の行は全体の振りやメモ' }
+};
+const T = () => TERMS[D?.g?.kind === 'music' ? 'music' : 'play'];
+const quote = h => T().q[0] + h + T().q[1];
+/* 役名のすぐ後ろに続けるとき。かぎかっこがない歌詞は、間をあける */
+const after = h => (T().q[0] ? '' : '　') + quote(h);
+const perfName = c => c && c.performer_id && D.members.some(m => m.user_id === c.performer_id) ? nameOf(c.performer_id) : T().perf + 'なし';
+/* 1行を複数で担当できる。「みお＆春人」は2人、「全員」は役を持っている人全員 */
+const ALL = '全員', SEP = /[＆&／/]/;
+const splitRole = r => { r = (r || '').trim(); if (!r) return []; if (r === ALL || (D && D.chars.some(c => c.name === r))) return [r]; return [...new Set(r.split(SEP).map(n => n.trim()).filter(Boolean))]; };
+const okRole = r => { const p = splitRole(r); return p.length > 0 && p.length <= 31 && p.every(n => n === ALL ? p.length === 1 : !badName(n)); };
+const castNames = list => [...new Set(list.flatMap(splitRole).filter(n => n !== ALL))];
+const castFields = r => { const p = splitRole(r); if (p[0] === ALL) return { character_id: null, co_character_ids: [], everyone: true }; const ids = p.map(n => D.chars.find(c => c.name === n)?.id).filter(Boolean); return { character_id: ids[0] || null, co_character_ids: ids.slice(1), everyone: false }; };
+const castOf = x => [x.character_id, ...(x.co_character_ids || [])].map(id => id && D.chars.find(c => c.id === id)).filter(Boolean);
+const castText = x => x.everyone ? ALL : castOf(x).map(c => c.name).join('＆');
+const usesChar = (x, id) => x.character_id === id || (x.co_character_ids || []).includes(id);
+/* 表記は「役名(アカウント名)」に統一。複数なら＆でつなぐ */
+const who = c => esc(c.name) + '(' + esc(perfName(c)) + ')';
+const label = x => { if (x.everyone) return ALL; const cs = castOf(x); return cs.length ? cs.map(who).join('＆') : x.kind === 'move' ? T().stage : T().role + 'なし'; };
+/* 書きかけの役名（まだ登録されていない名前もある）の表記 */
+const draftWho = r => { const p = splitRole(r); if (!p.length) return T().stage; if (p[0] === ALL) return ALL; return p.map(n => { const c = D.chars.find(c => c.name === n); return c ? who(c) : esc(n) + '(' + T().perf + 'なし)'; }).join('＆'); };
 const myId = () => V.demo ? 'demo-me' : U?.id;
-const isMine = x => charOf(x)?.performer_id === myId();
+const isMine = x => { const me = myId(); return x.everyone ? D.chars.some(c => c.performer_id === me) : castOf(x).some(c => c.performer_id === me); };
 const canEdit = () => D && (D.role === 'leader' || D.role === 'editor');
 const roles = () => D.chars.map(c => c.name);
 const known = n => { const c = D.chars.find(c => c.name === n); return c && c.performer_id && D.members.some(m => m.user_id === c.performer_id) ? c.performer_id : ''; };
@@ -251,6 +279,23 @@ const pick = (name, cur, l = '指示の文字色') => `<div class="sub">${l}</di
 const picked = name => document.querySelector(`input[name="${name}"]:checked`)?.value || '';
 const profTags = uid => { const p = D.people[uid] || {}, out = []; if (p.gender) out.push('性別 ' + p.gender); if (p.height) out.push('身長 ' + p.height + 'cm'); if (p.affiliation) out.push('所属 ' + p.affiliation); if (p.age !== null && p.age !== undefined) out.push('年齢 ' + p.age + '歳'); return out; };
 
+const kindPick = cur => `<div class="sub">作品の種類</div><div class="row">${Object.entries(TERMS).map(([k, v]) => `<label class="pick"><input type="radio" name="kind" value="${k}" ${cur === k ? 'checked' : ''}>${v.kind}</label>`).join('')}</div><div class="sub">「${TERMS.play.script}・${TERMS.play.role}・${TERMS.play.line}」か「${TERMS.music.script}・${TERMS.music.role}・${TERMS.music.move}」か、画面の呼び方が変わります。あとからリーダーが変えられます。</div>`;
+/* 編集画面で、入力中の役名の担当者を見せる */
+const castInfo = r => {
+  const t = T(), p = splitRole(r), tail = `（${t.perf}は「${t.roles}」で変えられます）`;
+  if (!p.length) return esc(t.perf + 'なし' + tail);
+  if (p[0] === ALL) return esc(`${t.role}を持っている全員の出番になります`);
+  return esc(t.perf + '：' + p.map(n => { const c = D.chars.find(c => c.name === n); return (p.length > 1 ? n + '→' : '') + (c ? perfName(c) : t.perf + 'なし'); }).join('、') + tail);
+};
+/* 役名を変えたとき、書きかけの下書きの中の名前も変える（＆でつないだ中も） */
+function renameInDraft(txt, a, b) {
+  return txt.split('\n').map(l => {
+    const mv = /^[ \t　]*[＊*]/.test(l), m = mv ? l.match(/^([ \t　]*[＊*][ \t　]*)([^：:「」]{1,80})(?=[ \t　]*[：:])/) : l.match(/^([ \t　]*)([^「」]{1,80})(?=「)/);
+    if (!m) return l; const parts = m[2].split(/([＆&／/])/);
+    if (!parts.some(p => p.trim() === a)) return l;
+    return m[1] + parts.map(p => p.trim() === a ? p.replace(a, b) : p).join('') + l.slice(m[0].length);
+  }).join('\n');
+}
 /* 役名がなければ登場人物に追加し、演者が未定なら選んだ人を入れる */
 async function ensureChar(n, perf) {
   let c = D.chars.find(c => c.name === n);
@@ -264,7 +309,7 @@ function itemHTML(s, r, edit) {
   const x = r.x, m = D.memos[x.id], mk = D.marks[x.id] && MK[D.marks[x.id]] ? D.marks[x.id] : '';
   return `<div class="item"><div class="time">${fmt(r.start)}<br>${x.seconds}秒</div><div style="display:flex;flex-direction:column;gap:6px;min-width:0">
  <div><b>${label(x)}</b>${x.simultaneous ? '<span class="sub"> ・直前と同時</span>' : ''}</div>
- ${x.kind === 'line' ? `<div class="speech">「<span class="${mk ? 'mk mk-' + mk : ''}">${esc(x.body)}</span>」</div>` : `<div class="move"><b>動き</b> ${esc(x.body)}</div>`}
+ ${x.kind === 'line' ? `<div class="speech">${quote(`<span class="${mk ? 'mk mk-' + mk : ''}">${esc(x.body)}</span>`)}</div>` : `<div class="move"><b>${T().move}</b> ${esc(x.body)}</div>`}
  ${x.direction ? `<div class="note pub"><b>全体指示</b> <span class="${dcls(x.direction_color)}">${esc(x.direction)}</span></div>` : ''}
  ${m ? `<div class="note priv"><b>自分だけ</b> <span class="${dcls(m.color)}">${esc(m.body)}</span></div>` : ''}
  <div class="row">${btn('memo', m ? '自分メモを直す' : '＋自分メモ', 'link', `data-id="${x.id}"`)}${x.kind === 'line' ? btn('mark', mk ? 'マーカーを変える' : '＋マーカー', 'link', `data-id="${x.id}"`) : ''}
@@ -273,7 +318,7 @@ function itemHTML(s, r, edit) {
 function authView() {
   const up = V.auth === 'up', fg = V.auth === 'forgot';
   if (V.sent) return `<h1 class="brand">セリフリ</h1><div class="card"><b>確認メールを送りました</b><div>${esc(V.sent)} に届いたメールのリンクを開くと、登録が終わります。</div><div class="sub">届かないときは、迷惑メールのフォルダも確かめてください。</div>${btn('authmode', 'ログイン画面へ', 'pri', 'data-v="in"')}</div>`;
-  return `<h1 class="brand">セリフリ</h1><div class="sub">台本と配役、演出の指示を、稽古の仲間と共有するノートです。</div>
+  return `<h1 class="brand">セリフリ</h1><div class="sub">台本と配役、演出の指示を、稽古の仲間と共有するノートです。歌割りやダンスの振り分けにも使えます。</div>
  ${pendingJoin ? `<div class="demo">招待コード <b>${esc(pendingJoin)}</b> の作品に参加します。ログインか新規登録をしてください。</div>` : ''}
  ${fg ? '' : `<div class="seg" role="group" aria-label="ログインか新規登録">${btn('authmode', 'ログイン', '', `data-v="in" aria-pressed="${!up}"`)}${btn('authmode', '新規登録', '', `data-v="up" aria-pressed="${up}"`)}</div>`}
  <form id="af" class="card">${fg ? '<b>パスワードの再設定</b><div class="sub">登録したメールアドレスに、再設定用のリンクを送ります。</div>' : ''}
@@ -283,7 +328,7 @@ function authView() {
  ${up ? '<div class="sub">登録すると、<a href="#privacy">プライバシーポリシー</a>に同意したものとみなします。</div>' : ''}
  <button class="pri" type="submit">${fg ? 'リンクを送る' : up ? '登録する' : 'ログイン'}</button></form>
  <div>${fg ? btn('authmode', '‹ ログインに戻る', 'link', 'data-v="in"') : btn('authmode', 'パスワードを忘れた', 'link', 'data-v="forgot"')}</div>
- <div class="card"><b>どんなアプリ？</b><div class="sub">登録しなくても、台本入りのサンプルを見られます。</div><div>${btn('sample', 'サンプルを見る')}</div></div>
+ <div class="card"><b>どんなアプリ？</b><div class="sub">登録しなくても、台本や歌割りが入ったサンプルを見られます。</div><div>${btn('sample', 'サンプルを見る')}</div></div>
  <div class="sub"><a href="#privacy">プライバシーポリシー</a></div>`;
 }
 const newpwView = () => `<h1 class="brand">セリフリ</h1><form id="npf" class="card"><b>新しいパスワード</b>${input('np', 'パスワード（6文字以上）', '', 'type="password" required minlength="6" autocomplete="new-password"')}<button class="pri" type="submit">変更する</button></form>`;
@@ -292,35 +337,37 @@ function home() {
   return `<div class="row between"><h1>セリフリ</h1>${btn('profile', esc(ME.display_name || 'プロフィール') + ' ›', 'link')}</div>
  ${ADMIN ? `<div class="card"><div class="row between"><b>運営者だけに表示</b>${btn('stats', '更新', 'link')}</div><div class="stats">${[['登録者', ADMIN.users + '人'], ['今週の新規', '+' + ADMIN.new7 + '人'], ['PREMIUM', ADMIN.premium + '人'], ['作品', ADMIN.groups + '件']].map(([k, v]) => `<div><div class="sub">${k}</div><b>${v}</b></div>`).join('')}</div></div>` : ''}
  <div class="row between"><h2>参加中の作品</h2><span class="tag">${free ? 'FREE ' + GROUPS.length + ' / 1' : 'PREMIUM'}</span></div>
- ${GROUPS.map(g => `<div class="card"><div class="row between"><b>${esc(g.name)}</b><span class="tag">${RN[g.role]}</span></div>${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}${btn('open', '台本を開く', 'pri', `data-id="${g.id}"`)}</div>`).join('') || `<div class="card"><b>まだ作品がありません</b><div class="sub">作品を作るか、仲間から届いた招待コードで参加してください。どんなアプリか知りたいときは、台本入りのサンプルを見られます。</div><div>${btn('sample', 'サンプルを見る', 'pri')}</div></div>`}
+ ${GROUPS.map(g => `<div class="card"><div class="row between"><b>${esc(g.name)}</b><span class="row">${g.kind === 'music' ? '<span class="tag">歌・ダンス</span>' : ''}<span class="tag">${RN[g.role]}</span></span></div>${g.description ? `<div class="sub">${esc(g.description)}</div>` : ''}${btn('open', g.kind === 'music' ? '歌割りを開く' : '台本を開く', 'pri', `data-id="${g.id}"`)}</div>`).join('') || `<div class="card"><b>まだ作品がありません</b><div class="sub">作品を作るか、仲間から届いた招待コードで参加してください。どんなアプリか知りたいときは、台本や歌割りが入ったサンプルを見られます。</div><div>${btn('sample', 'サンプルを見る', 'pri')}</div></div>`}
  <div class="row">${btn('newg', '作品を作る')}${btn('join', '招待コードで参加')}${GROUPS.length ? btn('sample', 'サンプルを見る') : ''}${btn('profile', 'プロフィール')}${btn('plan', 'プラン')}</div>`;
 }
 function work() {
   const edit = canEdit();
-  let h = `<div>${btn('home', V.demo && !U ? '‹ ログイン画面へ' : '‹ マイページ', 'link')}</div>${V.demo ? `<div class="demo sample"><b>サンプル（見るだけ）</b>　自分の作品を作ると、ここで台本を書いたり編集したりできます。自分メモとマーカーは試せますが、保存はされません。<div>${btn('home', 'サンプルを閉じる', 'link')}</div></div>` : ''}<h1>${esc(D.g.name)}</h1><div class="row between"><div class="row"><span class="tag">${esc(nameOf(myId()))}：${RN[D.role]}</span><span class="tag">総時間 ${fmt(total())}</span></div>${V.tab === 'script' || V.tab === 'mine' ? btn('print', '印刷') : ''}</div>`;
+  let h = `<div>${btn('home', V.demo && !U ? '‹ ログイン画面へ' : '‹ マイページ', 'link')}</div>${V.demo ? `<div class="demo sample"><b>サンプル（見るだけ）</b>　自分の作品を作ると、ここで${T().script}を書いたり編集したりできます。自分メモとマーカーは試せますが、保存はされません。<div>${btn('home', 'サンプルを閉じる', 'link')}</div></div>` : ''}<h1>${esc(D.g.name)}</h1><div class="row between"><div class="row"><span class="tag">${esc(nameOf(myId()))}：${RN[D.role]}</span><span class="tag">総時間 ${fmt(total())}</span></div>${V.tab === 'script' || V.tab === 'mine' ? btn('print', '印刷') : ''}</div>`;
   if (V.tab === 'script' || V.tab === 'mine') {
     const only = V.tab === 'mine', count = D.scenes.reduce((c, s) => c + s.items.filter(isMine).length, 0);
-    h += `<div class="demo">${only ? `<b>${esc(nameOf(myId()))}の出番だけ</b>を表示中（${count}件）。「きっかけ」は直前の相手のセリフです。` : '<b>作品全体</b>を最初から順に表示中。全員分のセリフと動きが並びます。'}</div>`;
-    if (only && !count) h += '<div class="card">自分の出番がありません。演者は「登場人物」で決まります。</div>';
-    if (edit && !only) h += btn('write', '台本を書く（縦書き・横書き）', 'pri');
+    h += `<div class="demo">${only ? `<b>${esc(nameOf(myId()))}の出番だけ</b>を表示中（${count}件）。「きっかけ」は${T().cue}です。` : `<b>作品全体</b>を最初から順に表示中。全員分の${T().line}と${T().move}が並びます。`}</div>`;
+    if (only && !count) h += `<div class="card">自分の出番がありません。${T().perf}は「${T().roles}」で決まります。</div>`;
+    if (edit && !only) h += btn('write', T().write + '（縦書き・横書き）', 'pri');
     h += D.scenes.map((s, n) => {
       const t = timeline(s.items), rows = only ? t.rows.filter(r => isMine(r.x)) : t.rows;
       if (only && !rows.length) return '';
-      const cue = r => { if (!only) return ''; const p = cueOf(s, r); return p ? `<div class="sub" style="border-top:1px solid var(--line);padding-top:10px">きっかけ　${label(p)}「${esc(p.body)}」</div>` : ''; };
+      const cue = r => { if (!only) return ''; const p = cueOf(s, r); return p ? `<div class="sub" style="border-top:1px solid var(--line);padding-top:10px">きっかけ　${label(p)}${p.kind === 'line' ? after(esc(p.body)) : '　' + esc(p.body)}</div>` : ''; };
       return `<section class="card"><div class="row between"><h2 style="margin:0">${n + 1}. ${esc(s.name)}</h2><span class="time">${fmt(t.total)}</span></div>
    ${s.direction ? `<div class="note pub"><b>全体指示</b> <span class="${dcls(s.direction_color)}">${esc(s.direction)}</span></div>` : ''}
    ${rows.map(r => cue(r) + itemHTML(s, r, edit && !only)).join('') || '<div class="sub">まだ何もありません。</div>'}
-   ${edit && !only ? `<div class="row">${btn('bulk', 'まとめて書く', 'pri', `data-s="${s.id}"`)}${btn('item', '＋セリフ', '', `data-s="${s.id}" data-t="line"`)}${btn('item', '＋動き', '', `data-s="${s.id}" data-t="move"`)}${btn('scene', 'シーン設定', 'link', `data-s="${s.id}"`)}</div>` : ''}</section>`;
+   ${edit && !only ? `<div class="row">${btn('bulk', 'まとめて書く', 'pri', `data-s="${s.id}"`)}${btn('item', '＋' + T().line, '', `data-s="${s.id}" data-t="line"`)}${btn('item', '＋' + T().move, '', `data-s="${s.id}" data-t="move"`)}${btn('scene', T().scene + 'の設定', 'link', `data-s="${s.id}"`)}</div>` : ''}</section>`;
     }).join('');
-    if (edit && !only) h += btn('scene', '＋シーンを追加');
+    if (edit && !only) h += btn('scene', `＋${T().scene}を追加`);
   } else if (V.tab === 'chars') {
-    h += `<div class="demo sub">役名と演者をまとめて管理します。演者に選んだ人の画面の「自分の出番」に、その役のセリフと動きが出ます。</div>${edit ? btn('char', '＋登場人物を追加', 'pri') : ''}`
+    const t = T(), music = t === TERMS.music;
+    h += `<div class="demo sub">${music ? 'パートと担当をまとめて管理します。担当に選んだ人の画面の「自分の出番」に、そのパートの歌詞と振りが出ます。' : '役名と演者をまとめて管理します。演者に選んだ人の画面の「自分の出番」に、その役のセリフと動きが出ます。'}2人以上で担当する行や「全員」の行も、それぞれの「自分の出番」に出ます。</div>${edit ? btn('char', `＋${t.roles}を追加`, 'pri') : ''}`
       + (D.chars.map(c => {
-        const all = D.scenes.flatMap(s => s.items).filter(x => x.character_id === c.id);
-        return `<div class="card"><div class="row between"><b>${esc(c.name)}(${esc(perfName(c))})</b><span class="tag">セリフ ${all.filter(x => x.kind === 'line').length}・動き ${all.filter(x => x.kind === 'move').length}</span></div>${c.memo ? `<div class="sub" style="white-space:pre-wrap">${esc(c.memo)}</div>` : ''}${edit ? `<div>${btn('char', '編集', 'link', `data-id="${c.id}"`)}</div>` : ''}</div>`;
-      }).join('') || '<div class="card sub">まだ登場人物がいません。</div>');
+        const all = D.scenes.flatMap(s => s.items).filter(x => usesChar(x, c.id));
+        return `<div class="card"><div class="row between"><b>${esc(c.name)}(${esc(perfName(c))})</b><span class="tag">${t.line} ${all.filter(x => x.kind === 'line').length}・${t.move} ${all.filter(x => x.kind === 'move').length}</span></div>${c.memo ? `<div class="sub" style="white-space:pre-wrap">${esc(c.memo)}</div>` : ''}${edit ? `<div>${btn('char', '編集', 'link', `data-id="${c.id}"`)}</div>` : ''}</div>`;
+      }).join('') || `<div class="card sub">まだ${t.roles}がいません。</div>`);
   } else if (V.tab === 'members') {
     const lead = D.role === 'leader';
+    if (lead) h += `<div class="card"><div class="row between"><b>作品の設定</b><span class="tag">${T().kind}</span></div><div class="sub">作品名・概要・種類を変えられます（リーダーだけ）。種類で「${TERMS.play.script}・${TERMS.play.role}・${TERMS.play.line}」か「${TERMS.music.script}・${TERMS.music.role}・${TERMS.music.move}」かの呼び方が変わります。</div><div>${btn('gset', '設定を変える')}</div></div>`;
     if (!V.demo) h += `<div class="card"><div class="sub">招待コード</div><b style="font-size:20px;letter-spacing:.08em;user-select:all">${esc(D.g.invite_code)}</b><div class="row">${btn('copyinv', '招待リンクをコピー')}</div><div class="sub">リンクを開いて登録した人は、この作品に参加できます。</div></div>`;
     h += D.members.map(m => {
         const t = profTags(m.user_id), self = m.user_id === myId();
@@ -364,14 +411,14 @@ function printView() {
     return `<section><h3><span>${n + 1}. ${esc(s.name)}</span>${p.time ? `<span class="pt">${fmt(t.total)}</span>` : ''}</h3>${p.pub && s.direction ? `<div class="pd"><b>全体指示</b> <span class="${dcls(s.direction_color)}">${esc(s.direction)}</span></div>` : ''}`
       + rows.map(r => {
         const x = r.x, mk = p.mark && MK[D.marks[x.id]] ? D.marks[x.id] : '', memo = p.memo && D.memos[x.id], q = only && cueOf(s, r);
-        return (q ? `<div class="pc">きっかけ　${label(q)}「${esc(q.body)}」</div>` : '') + `<div class="pi">${p.time ? `<span class="pt">${fmt(r.start)}</span>` : ''}<div><b>${label(x)}</b>${x.kind === 'line' ? `「<span class="${mk ? 'mk mk-' + mk : ''}">${esc(x.body)}</span>」` : `　<span class="pm">${esc(x.body)}</span>`}${p.pub && x.direction ? `<div class="pd"><b>指示</b> <span class="${dcls(x.direction_color)}">${esc(x.direction)}</span></div>` : ''}${memo ? `<div class="pd">自分メモ　<span class="${dcls(memo.color)}">${esc(memo.body)}</span></div>` : ''}</div></div>`;
+        return (q ? `<div class="pc">きっかけ　${label(q)}${q.kind === 'line' ? after(esc(q.body)) : '　' + esc(q.body)}</div>` : '') + `<div class="pi">${p.time ? `<span class="pt">${fmt(r.start)}</span>` : ''}<div><b>${label(x)}</b>${x.kind === 'line' ? after(`<span class="${mk ? 'mk mk-' + mk : ''}">${esc(x.body)}</span>`) : `　<span class="pm">${esc(x.body)}</span>`}${p.pub && x.direction ? `<div class="pd"><b>指示</b> <span class="${dcls(x.direction_color)}">${esc(x.direction)}</span></div>` : ''}${memo ? `<div class="pd">自分メモ　<span class="${dcls(memo.color)}">${esc(memo.body)}</span></div>` : ''}</div></div>`;
       }).join('') + '</section>';
   }).join('');
   return `<div>${btn('pback', '‹ 台本へ', 'link')}</div><h1>印刷</h1>
- <div class="seg" role="group" aria-label="印刷する範囲">${btn('pscope', '全体の台本', '', `data-v="all" aria-pressed="${!only}"`)}${btn('pscope', '自分の出番', '', `data-v="mine" aria-pressed="${only}"`)}</div>
+ <div class="seg" role="group" aria-label="印刷する範囲">${btn('pscope', T().all, '', `data-v="all" aria-pressed="${!only}"`)}${btn('pscope', '自分の出番', '', `data-v="mine" aria-pressed="${only}"`)}</div>
  <div class="row">${ck('pub', '指示')}${ck('time', '時刻と尺')}${ck('mark', 'マーカー')}${ck('memo', '自分メモ')}</div>
  ${btn('doprint', '印刷する', 'pri')}<div class="sub">A4で印刷されます。スマホでは、印刷画面の「共有」からPDFとして保存することもできます。マーカーと自分メモは、自分が印刷したときだけ入ります。</div>
- <div class="paper${p.time ? '' : ' notime'}"><header><h2>${esc(D.g.name)}</h2><div>${only ? esc(nameOf(myId())) + 'の出番' : '全体の台本'}・総時間 ${fmt(total())}・${new Date().toLocaleDateString('ja-JP')}</div></header>${body || '<div>印刷する内容がありません。</div>'}</div>`;
+ <div class="paper${p.time ? '' : ' notime'}"><header><h2>${esc(D.g.name)}</h2><div>${only ? esc(nameOf(myId())) + 'の出番' : T().all}・総時間 ${fmt(total())}・${new Date().toLocaleDateString('ja-JP')}</div></header>${body || '<div>印刷する内容がありません。</div>'}</div>`;
 }
 
 /* ---------- サンプル（作品の数に数えない、見るだけの見本。データは保存しない） ---------- */
@@ -425,27 +472,68 @@ const SAMPLE = `○出会い
 生徒会長「……部員の条件は認めます。成果の方は？」
 部長「二号機が、全力で応援しています。」
 ＊生徒会長：ため息をつき、書類を二つに破る`;
-function sampleGroup() {
-  const cast = [['部長', 'demo-me', '発明部の部長。自信だけは満々'], ['新入部員', 'demo-2', '見学に来ただけの1年生。冷静なツッコミ役'], ['生徒会長', 'demo-1', '規則に厳しい。足音を立てずに現れる'], ['顧問', 'demo-3', 'いつも寝ている。都合が悪いとさらに眠くなる']];
+const SAMPLE_MUSIC = `○イントロ
+＊全員：うつむいて板付き。4カウント目で一斉に顔を上げる
+＊センター：一歩前へ出て、客席を指さす
+○1番Aメロ
+センター「チャイムが鳴ったら　それが合図」
+ハモリ「上履きのまま　廊下を駆けてく」
+センター「宿題はあとで　予定はまだ白紙」
+ラップ「Yeah　カバンを放り投げて　屋上まで一直線」
+ラップ「止まらないビート　鳴らすのは僕らのスニーカー」
+＊ラップ：上手から下手へ、ステップで横切る
+○Bメロ
+センター＆ハモリ「まだ名前のない　この気持ちを」
+コーラス「（ウォウォ）」
+センター＆ハモリ「夕焼けの空に　投げてみたい」
+コーラス「（ウォウォ）」
+＊全員：中央に集まり、肩を組む
+○サビ
+全員「放課後ジャンプ！」
+センター「きのうより高く」
+全員「放課後ジャンプ！」
+ハモリ「ひとりじゃ届かない」
+センター＆ハモリ＆ラップ「手を伸ばせば」
+全員「きっと届く　夕焼けの向こうへ」
+＊全員：「向こうへ」で全員ジャンプして、そのまま止まる`;
+function sampleGroup(kind) {
+  const music = kind === 'music';
+  const cast = music
+    ? [['センター', 'demo-me', 'メインで歌う。サビ前に一歩前へ出る'], ['ハモリ', 'demo-2', '上のハモリ。Bメロから合流'], ['ラップ', 'demo-1', '1番Aメロの後半を担当'], ['コーラス', 'demo-3', '合いの手とコーラス']]
+    : [['部長', 'demo-me', '発明部の部長。自信だけは満々'], ['新入部員', 'demo-2', '見学に来ただけの1年生。冷静なツッコミ役'], ['生徒会長', 'demo-1', '規則に厳しい。足音を立てずに現れる'], ['顧問', 'demo-3', 'いつも寝ている。都合が悪いとさらに眠くなる']];
   const chars = cast.map(([name, performer_id, memo], i) => ({ id: 'demo-c' + i, name, performer_id, memo }));
-  const cid = n => chars.find(c => c.name === n)?.id || null;
-  const scenes = parseDraft(SAMPLE).scenes.map((s, i) => ({ id: 'demo-s' + i, name: s.name, direction: '', direction_color: '', position: i + 1,
-    items: s.items.map((x, j) => ({ id: `demo-i${i}-${j}`, kind: x.type, character_id: x.chara ? cid(x.chara) : null, body: x.text, seconds: x.sec, simultaneous: false, direction: '', direction_color: '', position: j + 1 })) }));
-  const find = t => scenes.flatMap(s => s.items).find(x => x.body.startsWith(t));
-  Object.assign(scenes[0], { direction: 'テンポよく。前の人の語尾にかぶせない。' });
-  Object.assign(scenes[3], { direction: '最後の一言までは、本気の感動シーンとして演じる。', direction_color: 'purple' });
-  Object.assign(find('それ、先輩が'), { direction: '真顔で。笑わない', direction_color: 'red' });
-  Object.assign(find('上手から無言で'), { direction: '足音を立てない' });
-  Object.assign(find('装置の中から'), { simultaneous: true, direction: '客席に気づかれるまで待つ' });
+  const fields = r => { const p = !r ? [] : r === ALL ? [ALL] : r.split(SEP).map(n => n.trim()).filter(Boolean); if (p[0] === ALL) return { character_id: null, co_character_ids: [], everyone: true }; const ids = p.map(n => chars.find(c => c.name === n)?.id).filter(Boolean); return { character_id: ids[0] || null, co_character_ids: ids.slice(1), everyone: false }; };
+  const scenes = parseDraft(music ? SAMPLE_MUSIC : SAMPLE).scenes.map((s, i) => ({ id: 'demo-s' + i, name: s.name, direction: '', direction_color: '', position: i + 1,
+    items: s.items.map((x, j) => ({ id: `demo-i${i}-${j}`, kind: x.type, ...fields(x.chara), body: x.text, seconds: x.sec, simultaneous: false, direction: '', direction_color: '', position: j + 1 })) }));
+  const items = scenes.flatMap(s => s.items), find = t => items.find(x => x.body.startsWith(t));
+  let memos, marks, log;
+  if (music) {
+    Object.assign(scenes[0], { direction: '音が鳴る前から表情を作っておく。' });
+    Object.assign(scenes[3], { direction: '笑顔で、客席のいちばん後ろまで届く声で。', direction_color: 'red' });
+    Object.assign(find('まだ名前のない'), { direction: 'ハモリは3度上。センターより少し小さく', direction_color: 'blue' });
+    items.filter(x => x.body.startsWith('（ウォウォ）')).forEach(x => Object.assign(x, { simultaneous: true }));
+    Object.assign(find('（ウォウォ）'), { direction: 'メロディの語尾に重ねる' });
+    Object.assign(find('きっと届く'), { direction: '全員でそろえる。最後の「へ」は4拍のばす', direction_color: 'purple' });
+    memos = { [find('きのうより高く').id]: { body: '息つぎはこの前で', color: 'blue' } };
+    marks = { [find('チャイムが鳴ったら').id]: 'yellow' };
+    log = [['demo-4', 'サビ：振り「「向こうへ」で全員ジャンプして、」を編集', 20], ['demo-2', 'パート「ハモリ」を編集', 80], ['demo-4', `書いた歌詞を反映（区切り${scenes.length}件・項目${items.length}件）`, 1440]];
+  } else {
+    Object.assign(scenes[0], { direction: 'テンポよく。前の人の語尾にかぶせない。' });
+    Object.assign(scenes[3], { direction: '最後の一言までは、本気の感動シーンとして演じる。', direction_color: 'purple' });
+    Object.assign(find('それ、先輩が'), { direction: '真顔で。笑わない', direction_color: 'red' });
+    Object.assign(find('上手から無言で'), { direction: '足音を立てない' });
+    Object.assign(find('装置の中から'), { simultaneous: true, direction: '客席に気づかれるまで待つ' });
+    memos = { [find('……自動で').id]: { body: '一拍おいてから。開き直るように', color: 'blue' } };
+    marks = { [find('一号機を応援').id]: 'yellow' };
+    log = [['demo-4', '発表会：動き「布を勢いよく取る」を編集', 12], ['demo-2', '登場人物「顧問」を編集', 95], ['demo-4', `書いた台本を反映（場面${scenes.length}件・項目${items.length}件）`, 1440]];
+  }
   const me = ME?.display_name || 'あなた', t = m => new Date(Date.now() - m * 60000).toISOString();
   return {
-    g: { id: 'sample', name: '放課後の発明部（サンプル）', description: '4場面の短編コメディ', invite_code: 'SAMPLE' }, role: 'member',
+    g: music ? { id: 'sample', name: '放課後ジャンプ（サンプル）', description: '4人で歌って踊る1曲', invite_code: 'SAMPLE', kind: 'music' } : { id: 'sample', name: '放課後の発明部（サンプル）', description: '4場面の短編コメディ', invite_code: 'SAMPLE', kind: 'play' }, role: 'member',
     members: [['demo-4', 'leader'], ['demo-2', 'editor'], ['demo-1', 'member'], ['demo-me', 'member'], ['demo-3', 'member']].map(([user_id, role]) => ({ user_id, role })),
     people: { 'demo-me': { display_name: me, gender: DET.gender_public ? DET.gender : null }, 'demo-1': { display_name: '春人', gender: '男性', height: 172, affiliation: '劇団ひだまり' }, 'demo-2': { display_name: 'みお', gender: '女性' }, 'demo-3': { display_name: 'ヨッシー' }, 'demo-4': { display_name: 'TAKADA' } },
-    scenes, chars, draft: '',
-    memos: { [find('……自動で').id]: { body: '一拍おいてから。開き直るように', color: 'blue' } },
-    marks: { [find('一号機を応援').id]: 'yellow' },
-    log: [['demo-4', '発表会：動き「布を勢いよく取る」を編集', 12], ['demo-2', '登場人物「顧問」を編集', 95], ['demo-4', '書いた台本を反映（場面4件・項目46件）', 1440]].map(([user_id, summary, m]) => ({ user_id, summary, created_at: t(m) }))
+    scenes, chars, draft: '', memos, marks,
+    log: log.map(([user_id, summary, m]) => ({ user_id, summary, created_at: t(m) }))
   };
 }
 
@@ -526,8 +614,8 @@ ${tbl(['項目', '内容'], [['運営者', 'セリフリ運営（ガチがちぇ
 function parse(text) {
   const items = [], bad = []; text.split('\n').forEach((raw, i) => {
     const t = raw.trim(); if (!t) return; let m;
-    if (/^[＊*]/.test(t)) { const b = t.slice(1).trim(); if (!b) { bad.push(i + 1); return; } m = b.match(/^([^：:]{1,20})[：:]\s*(.+)$/); items.push({ type: 'move', chara: m ? m[1].trim() : '', text: m ? m[2] : b, sec: 3 }); }
-    else if (m = t.match(/^([^「」]{1,20})「(.+)」$/)) items.push({ type: 'line', chara: m[1].trim(), text: m[2], sec: Math.min(3600, Math.max(2, Math.ceil([...m[2]].length / 5))) });
+    if (/^[＊*]/.test(t)) { const b = t.slice(1).trim(); if (!b) { bad.push(i + 1); return; } m = b.match(/^([^：:]{1,80})[：:]\s*(.+)$/); if (m && !okRole(m[1])) m = null; items.push({ type: 'move', chara: m ? m[1].trim() : '', text: m ? m[2] : b, sec: 3 }); }
+    else if ((m = t.match(/^([^「」]{1,80})「(.+)」$/)) && okRole(m[1])) items.push({ type: 'line', chara: m[1].trim(), text: m[2], sec: Math.min(3600, Math.max(2, Math.ceil([...m[2]].length / 5))) });
     else bad.push(i + 1);
   }); return { items, bad };
 }
@@ -542,22 +630,22 @@ function parseDraft(text) {
 }
 function writer() {
   const v = !!V.vert;
-  return `<div class="row between">${btn('back', '‹ 台本へ', 'link')}<div class="seg" role="group" aria-label="書字方向">${btn('dir', '横書き', '', `data-v="" aria-pressed="${!v}"`)}${btn('dir', '縦書き', '', `data-v="1" aria-pressed="${v}"`)}</div></div>
- <h1>台本を書く</h1><div class="sub">${esc(D.g.name)}</div>
+  return `<div class="row between">${btn('back', `‹ ${T().script}へ`, 'link')}<div class="seg" role="group" aria-label="書字方向">${btn('dir', '横書き', '', `data-v="" aria-pressed="${!v}"`)}${btn('dir', '縦書き', '', `data-v="1" aria-pressed="${v}"`)}</div></div>
+ <h1>${T().write}</h1><div class="sub">${esc(D.g.name)}</div>
  <div class="wgrid"><div class="wleft">
  <div class="row" id="chips"></div>
- <div class="row"><input id="role" placeholder="新しい役名" maxlength="20" aria-label="新しい役名" style="flex:1;min-width:0">${btn('addrole', 'セリフを入れる')}</div>
- <div class="sub">直前のセリフ（3つ）</div><div id="prev" class="${v ? 'vert' : ''}"></div>
- <textarea id="wt" class="${v ? 'vert' : ''}" maxlength="200000" aria-label="台本の本文" placeholder="○出会い&#10;放課後の部室。&#10;部長「できた！」&#10;＊部長：布を取る">${esc(D.draft)}</textarea>
+ <div class="row"><input id="role" placeholder="新しい${T().roleName}" maxlength="20" aria-label="新しい${T().roleName}" style="flex:1;min-width:0">${btn('addrole', T().line + 'を入れる')}</div>
+ <div class="sub">直前の${T().line}（3つ）</div><div id="prev" class="${v ? 'vert' : ''}"></div>
+ <textarea id="wt" class="${v ? 'vert' : ''}" maxlength="200000" aria-label="${T().script}の本文" placeholder="${T().ph}">${esc(D.draft)}</textarea>
  <div id="count" class="sub"></div>${btn('reflect', '台本に反映する', 'pri')}
- <details class="sub"><summary>書き方</summary>○で始まる行は場面の見出し<br>役名「セリフ」はセリフ<br>＊役名：内容はその役の動き<br>それ以外の行はト書き<br>下書きは自動で保存され、ほかの端末からも続きを書けます</details>
+ <details class="sub"><summary>書き方</summary>${T().howto}<br>下書きは自動で保存され、ほかの端末からも続きを書けます</details>
  </div><aside class="wpane card" aria-label="プレビュー"><div class="row between"><b>プレビュー</b><span class="sub">反映するとこの形で入ります</span></div><div id="wprev"></div></aside></div>`;
 }
 function recent() {
   const t = $('wt'); if (!t) return; const head = t.value.slice(0, t.selectionStart), before = head.slice(0, head.lastIndexOf('\n') + 1);
-  const drafted = parseDraft(before).scenes.flatMap(s => s.items).filter(x => x.type === 'line').map(x => { const c = D.chars.find(c => c.name === x.chara); return { kind: 'line', body: x.text, character_id: c?.id, _n: x.chara }; });
-  const all = [...D.scenes.flatMap(s => s.items).filter(x => x.kind === 'line'), ...drafted].slice(-3);
-  const html = all.map(x => `<p><b>${x._n && !x.character_id ? esc(x._n) + '(演者なし)' : label(x)}</b>「${esc(x.body)}」</p>`).join('') || '<p class="sub">まだセリフはありません。</p>', el = $('prev');
+  const drafted = parseDraft(before).scenes.flatMap(s => s.items).filter(x => x.type === 'line').map(x => ({ h: draftWho(x.chara), body: x.text }));
+  const all = [...D.scenes.flatMap(s => s.items).filter(x => x.kind === 'line').map(x => ({ h: label(x), body: x.body })), ...drafted].slice(-3);
+  const html = all.map(x => `<p><b>${x.h}</b>${after(esc(x.body))}</p>`).join('') || `<p class="sub">まだ${T().line}はありません。</p>`, el = $('prev');
   if (el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html; el.scrollTop = el.scrollHeight; el.scrollLeft = V.vert ? -el.scrollWidth : 0; }
 }
 /* PCなど画面が広いときだけ、右側に反映後の形を表示する */
@@ -565,8 +653,7 @@ const wideWriter = () => { const p = document.querySelector('.wpane'); return !!
 function wpreview() {
   const el = $('wprev'); if (!el || !wideWriter()) return;
   const { scenes } = parseDraft($('wt').value), first = D.scenes.length === 1 && !D.scenes[0].items.length && !D.scenes[0].direction ? 0 : D.scenes.length;
-  const who = n => n ? esc(n) + '(' + esc(known(n) ? nameOf(known(n)) : '演者なし') + ')' : 'ト書き';
-  el.innerHTML = scenes.map((s, i) => `<section class="pv-s"${s.line !== undefined ? ` data-line="${s.line}"` : ''}><h3>${first + i + 1}. ${esc(s.name || `第${first + i + 1}場`)}</h3>${s.items.map(x => `<div class="pv-i" data-line="${x.line}"><b>${who(x.chara)}</b>${x.type === 'line' ? `<span class="pv-line">「${esc(x.text)}」</span>` : `<span class="pv-move">${esc(x.text)}</span>`}</div>`).join('') || '<div class="sub">まだ何もありません。</div>'}</section>`).join('') || '<div class="sub">左に書くと、ここに台本の形で表示されます。</div>';
+  el.innerHTML = scenes.map((s, i) => `<section class="pv-s"${s.line !== undefined ? ` data-line="${s.line}"` : ''}><h3>${first + i + 1}. ${esc(s.name || T().unnamed(first + i + 1))}</h3>${s.items.map(x => `<div class="pv-i" data-line="${x.line}"><b>${draftWho(x.chara)}</b>${x.type === 'line' ? `<span class="pv-line">${after(esc(x.text))}</span>` : `<span class="pv-move">${esc(x.text)}</span>`}</div>`).join('') || '<div class="sub">まだ何もありません。</div>'}</section>`).join('') || `<div class="sub">左に書くと、ここに${T().script}の形で表示されます。</div>`;
   delete el.dataset.cur; whighlight();
 }
 function whighlight() {
@@ -580,10 +667,10 @@ function whighlight() {
 let wpt = null;
 function status() {
   if (!$('wt')) return; const { scenes, odd } = parseDraft($('wt').value), all = scenes.flatMap(s => s.items);
-  const names = [...new Set([...roles(), ...all.map(x => x.chara).filter(Boolean)])];
-  $('chips').innerHTML = btn('ins', '○場面', '', 'data-s="1"') + btn('ins', '＊動き', '', 'data-m="1"') + names.map(c => btn('ins', esc(c), '', `data-r="${esc(c)}"`)).join('');
+  const names = [...new Set([...roles(), ...castNames(all.map(x => x.chara))])];
+  $('chips').innerHTML = btn('ins', '○' + T().head, '', 'data-s="1"') + btn('ins', '＊' + T().move, '', 'data-m="1"') + [...names, ALL].map(c => btn('ins', esc(c), '', `data-r="${esc(c)}"`)).join('');
   recent(); clearTimeout(wpt); wpt = setTimeout(wpreview, 150);
-  $('count').innerHTML = `場面 ${scenes.length}・セリフ ${all.filter(x => x.type === 'line').length}・動き/ト書き ${all.filter(x => x.type === 'move').length}${odd.length ? `<div style="color:var(--bad)">${odd.join('、')}行目はセリフの形になっていないため、ト書きになります。</div>` : ''}`;
+  $('count').innerHTML = `${T().head} ${scenes.length}・${T().line} ${all.filter(x => x.type === 'line').length}・${T().moves} ${all.filter(x => x.type === 'move').length}${odd.length ? `<div style="color:var(--bad)">${odd.join('、')}行目は${T().line}の形になっていないため、${T().stageLong}になります。</div>` : ''}`;
 }
 let dt = null;
 function saveDraft() {
@@ -592,9 +679,9 @@ function saveDraft() {
 }
 let bm = {};
 function preview() {
-  const { items, bad } = parse($('bt').value), names = [...new Set(items.map(x => x.chara).filter(Boolean))];
-  $('bp').innerHTML = `<div>${items.length}件を追加（尺は仮で合計 ${fmt(items.reduce((n, x) => n + x.sec, 0))}）</div>${bad.length ? `<div style="color:var(--bad)">${bad.join('、')}行目が読み取れません。役名「セリフ」か ＊役名：動き の形にしてください。</div>` : ''}`
-    + names.map(c => { const w = bm[c] ?? known(c); return `<label>${esc(c)} の演者<select data-r="${esc(c)}"><option value="">演者なし</option>${memberOpts(w)}</select></label>`; }).join('');
+  const { items, bad } = parse($('bt').value), names = castNames(items.map(x => x.chara)), t = T();
+  $('bp').innerHTML = `<div>${items.length}件を追加（尺は仮で合計 ${fmt(items.reduce((n, x) => n + x.sec, 0))}）</div>${bad.length ? `<div style="color:var(--bad)">${bad.join('、')}行目が読み取れません。${t.role}「${t.line}」か ＊${t.role}：${t.move} の形にしてください。</div>` : ''}`
+    + names.map(c => { const w = bm[c] ?? known(c); return `<label>${esc(c)} の${t.perf}<select data-r="${esc(c)}"><option value="">${t.perf}なし</option>${memberOpts(w)}</select></label>`; }).join('');
 }
 
 /* ---------- 下から出る入力画面 ---------- */
@@ -616,7 +703,10 @@ async function reload() { if (D) await loadGroup(D.g.id); }
 /* ---------- 操作 ---------- */
 const A = {
   authmode(d) { V.auth = d.v; V.sent = ''; },
-  sample() { V.demo = true; D = sampleGroup(); V.view = 'work'; V.tab = 'script'; scrollTo(0, 0); },
+  sample(d) {
+    if (!d.k) { open('サンプルを見る', `<div class="sub">どちらの見本を見ますか。どちらも見るだけで、作品の数には数えません。</div><div class="row">${btn('sample', '演劇の台本', 'pri', 'data-k="play"')}${btn('sample', '歌とダンス', 'pri', 'data-k="music"')}</div>`, null, null); return 'keep'; }
+    close(); V.demo = true; D = sampleGroup(d.k); V.view = 'work'; V.tab = 'script'; scrollTo(0, 0);
+  },
   stats() { run(async () => { await loadStats(); render(); toast('最新の数字にしました。'); }); return 'keep'; },
   home() { if (V.demo) { V.demo = false; D = null; V.view = U ? 'home' : 'auth'; scrollTo(0, 0); return; } V.view = 'home'; if (ch) { sb.removeChannel(ch); ch = null; } D = null; run(async () => { await loadGroups(); render(); }); },
   plan() { V.view = 'plan'; scrollTo(0, 0); }, profile() { V.view = 'profile'; scrollTo(0, 0); run(async () => { await loadSessions(); if (V.view === 'profile') render(); }); },
@@ -645,9 +735,10 @@ const A = {
   },
   newg() {
     if (full()) return 'keep';
-    open('作品を作る', input('n', '作品名', '', 'required maxlength="40"') + input('d', '概要', '', 'maxlength="80"'), '作る', async () => {
-      if (!val('n')) return false;
+    open('作品を作る', input('n', '作品名', '', 'required maxlength="40"') + input('d', '概要', '', 'maxlength="80"') + kindPick('play'), '作る', async () => {
+      if (!val('n')) return false; const kind = picked('kind') || 'play';
       const gid = ok(await sb.rpc('create_group', { p_name: val('n'), p_description: val('d') }));
+      if (kind !== 'play') { const { error } = await sb.from('groups').update({ kind }).eq('id', gid); if (error) toast('作品の種類を設定できませんでした。「作品の設定」から変えてください。'); }
       await loadGroups(); await openGroup(gid); V.view = 'write'; V.tab = 'script';
     }); return 'keep';
   },
@@ -657,6 +748,13 @@ const A = {
       if (!val('c')) return false;
       const gid = ok(await sb.rpc('join_group', { p_code: val('c') })); pendingJoin = null;
       await loadGroups(); await openGroup(gid); V.view = 'work'; V.tab = 'script';
+    }); return 'keep';
+  },
+  gset() {
+    if (D.role !== 'leader') return 'keep';
+    open('作品の設定', input('n', '作品名', D.g.name, 'required maxlength="40"') + input('d', '概要', D.g.description || '', 'maxlength="80"') + kindPick(D.g.kind || 'play'), '保存', async () => {
+      if (!val('n')) return false; const v = { name: val('n'), description: val('d'), kind: picked('kind') || 'play' };
+      ok(await sb.from('groups').update(v).eq('id', D.g.id)); await log('作品の設定を変更'); await reload();
     }); return 'keep';
   },
   copyinv() {
@@ -689,12 +787,13 @@ const A = {
   },
   bulk(d) {
     if (!canEdit()) return 'keep'; const s = D.scenes.find(s => s.id === d.s), dk = 'butai-bulk:' + s.id; bm = {};
-    open('まとめて書く：' + esc(s.name), `<div class="sub">1行に1つ。セリフは <b>役名「セリフ」</b>、動きは <b>＊役名：内容</b>。下のボタンで形を入力できます。</div><div class="row">${roles().map(c => btn('ins', esc(c), '', `data-r="${esc(c)}"`)).join('')}${btn('ins', '＊動き', '', 'data-m="1"')}</div><label>台本<textarea id="bt" style="min-height:180px" placeholder="部長「できた！」&#10;＊部長：布を取る">${esc(local.get(dk))}</textarea></label><div id="bp" style="display:flex;flex-direction:column;gap:8px"></div>`, 'まとめて追加', async () => {
-      const { items, bad } = parse($('bt').value); if (bad.length || !items.length) { toast(bad.length ? '読み取れない行を直してください。' : '台本を入力してください。'); return false; }
-      const names = [...new Set(items.map(x => x.chara).filter(Boolean))], perf = Object.fromEntries(names.map(n => [n, bm[n] ?? known(n)]));
+    const t = T();
+    open('まとめて書く：' + esc(s.name), `<div class="sub">1行に1つ。${t.line}は <b>${t.role}「${t.line}」</b>、${t.move}は <b>＊${t.role}：内容</b>。2人以上は <b>${t.role}＆${t.role}</b>、みんなは <b>全員</b>。下のボタンで形を入力できます。</div><div class="row">${[...roles(), ALL].map(c => btn('ins', esc(c), '', `data-r="${esc(c)}"`)).join('')}${btn('ins', '＊' + t.move, '', 'data-m="1"')}</div><label>${t.script}<textarea id="bt" style="min-height:180px" placeholder="${t.bph}">${esc(local.get(dk))}</textarea></label><div id="bp" style="display:flex;flex-direction:column;gap:8px"></div>`, 'まとめて追加', async () => {
+      const { items, bad } = parse($('bt').value); if (bad.length || !items.length) { toast(bad.length ? '読み取れない行を直してください。' : t.script + 'を入力してください。'); return false; }
+      const names = castNames(items.map(x => x.chara)), perf = Object.fromEntries(names.map(n => [n, bm[n] ?? known(n)]));
       for (const n of names) await ensureChar(n, perf[n]);
       const base = nextPos(s.items);
-      ok(await sb.from('script_items').insert(items.map((x, i) => ({ group_id: D.g.id, scene_id: s.id, kind: x.type, character_id: x.chara ? D.chars.find(c => c.name === x.chara).id : null, body: x.text, seconds: x.sec, position: base + i }))));
+      ok(await sb.from('script_items').insert(items.map((x, i) => ({ group_id: D.g.id, scene_id: s.id, kind: x.type, ...castFields(x.chara), body: x.text, seconds: x.sec, position: base + i }))));
       local.set(dk, ''); await log(`${s.name}：${items.length}件をまとめて追加`); await reload();
     });
     $('bt').addEventListener('input', () => { local.set(dk, $('bt').value); preview(); }); preview(); return 'keep';
@@ -703,25 +802,25 @@ const A = {
   back() { V.view = 'work'; V.tab = 'script'; },
   dir(d) { V.vert = !!d.v; savePrefs(); $('wt').classList.toggle('vert', V.vert); $('prev').classList.toggle('vert', V.vert); $('prev').dataset.h = ''; recent(); document.querySelectorAll('[data-a=dir]').forEach(b => b.setAttribute('aria-pressed', !!b.dataset.v === V.vert)); return 'keep'; },
   addrole() {
-    const c = val('role').replace(/[「」]/g, ''); if (!c) { toast('役名を入力してください。'); return 'keep'; } if (badName(c)) { toast('この役名は使えません。'); return 'keep'; }
+    const c = val('role').replace(/[「」]/g, ''); if (!c) { toast(T().roleName + 'を入力してください。'); return 'keep'; } if (badName(c) || c === ALL) { toast('この' + T().roleName + 'は使えません。'); return 'keep'; }
     $('role').value = ''; A.ins({ r: c }); if (!D.chars.some(x => x.name === c)) run(async () => { await ensureChar(c); status(); });
     return 'keep';
   },
   reflect() {
     const { scenes } = parseDraft($('wt').value), all = scenes.flatMap(s => s.items); if (!scenes.length) { toast('本文を書いてから反映してください。'); return 'keep'; } bm = {};
-    const names = [...new Set(all.map(x => x.chara).filter(Boolean))];
-    open('台本に反映する', `<div>場面${scenes.length}件、項目${all.length}件を作品の末尾に追加します。反映後の直しは各項目の「編集」で行います。</div>` + names.map(c => `<label>${esc(c)} の演者<select data-r="${esc(c)}"><option value="">演者なし</option>${memberOpts(known(c))}</select></label>`).join(''), '反映する', async () => {
+    const names = castNames(all.map(x => x.chara)), t = T();
+    open(t.script + 'に反映する', `<div>${t.head}${scenes.length}件、項目${all.length}件を作品の末尾に追加します。反映後の直しは各項目の「編集」で行います。</div>` + names.map(c => `<label>${esc(c)} の${t.perf}<select data-r="${esc(c)}"><option value="">${t.perf}なし</option>${memberOpts(known(c))}</select></label>`).join(''), '反映する', async () => {
       if (!canEdit()) return;
       for (const n of names) await ensureChar(n, bm[n] ?? known(n));
       let pos = nextPos(D.scenes), count = D.scenes.length;
       const only = D.scenes.length === 1 ? D.scenes[0] : null;
       if (only && !only.items.length && !only.direction) { ok(await sb.from('scenes').delete().eq('id', only.id)); pos = 1; count = 0; }
       for (const [i, s] of scenes.entries()) {
-        const sc = ok(await sb.from('scenes').insert({ group_id: D.g.id, name: s.name || `第${count + i + 1}場`, position: pos + i }).select().single());
-        if (s.items.length) ok(await sb.from('script_items').insert(s.items.map((x, j) => ({ group_id: D.g.id, scene_id: sc.id, kind: x.type, character_id: x.chara ? D.chars.find(c => c.name === x.chara).id : null, body: x.text, seconds: x.sec, position: j + 1 }))));
+        const sc = ok(await sb.from('scenes').insert({ group_id: D.g.id, name: s.name || t.unnamed(count + i + 1), position: pos + i }).select().single());
+        if (s.items.length) ok(await sb.from('script_items').insert(s.items.map((x, j) => ({ group_id: D.g.id, scene_id: sc.id, kind: x.type, ...castFields(x.chara), body: x.text, seconds: x.sec, position: j + 1 }))));
       }
       clearTimeout(dt); ok(await sb.from('drafts').delete().eq('group_id', D.g.id).eq('user_id', U.id)); D.draft = '';
-      await log(`書いた台本を反映（場面${scenes.length}件・項目${all.length}件）`); V.view = 'work'; V.tab = 'script'; await reload();
+      await log(`書いた${t.script}を反映（${t.head}${scenes.length}件・項目${all.length}件）`); V.view = 'work'; V.tab = 'script'; await reload();
     }); return 'keep';
   },
   ins(d) {
@@ -729,41 +828,48 @@ const A = {
     const pre = line.trim() ? '\n' : '', add = d.s ? '○' : d.m ? '＊' : d.r + '「」'; t.value = v.slice(0, p) + pre + add + v.slice(p); const c = p + pre.length + add.length - (d.r ? 1 : 0); t.focus(); t.setSelectionRange(c, c); t.dispatchEvent(new Event('input', { bubbles: true })); return 'keep';
   },
   char(d) {
-    if (!canEdit()) return 'keep'; const c = D.chars.find(c => c.id === d.id), used = c && D.scenes.some(s => s.items.some(x => x.character_id === c.id));
-    open(c ? '登場人物を編集' : '登場人物を追加', input('cn', '役名', c?.name || '', 'required maxlength="20"') + `<label>演者<select id="cw"><option value="">演者なし</option>${memberOpts(c?.performer_id)}</select></label>` + area('cm', 'メモ（年齢・性格・口調など。全員に表示）', c?.memo || '', 'maxlength="1000"') + (c ? `<div class="sub">役名を変えると、台本の表記も変わります。演者を変えると、この役のセリフと動きはすべて新しい演者の出番になります。${used ? '台本で使っている役は削除できません。' : ''}</div>` : ''), '保存', async () => {
+    if (!canEdit()) return 'keep'; const t = T(), c = D.chars.find(c => c.id === d.id), used = c && D.scenes.some(s => s.items.some(x => x.character_id === c.id));
+    open(c ? t.roles + 'を編集' : t.roles + 'を追加', input('cn', t.roleName, c?.name || '', 'required maxlength="20"') + `<label>${t.perf}<select id="cw"><option value="">${t.perf}なし</option>${memberOpts(c?.performer_id)}</select></label>` + area('cm', t.memo, c?.memo || '', 'maxlength="1000"') + (c ? `<div class="sub">${t.roleName}を変えると、${t.script}の表記も変わります。${t.perf}を変えると、この${t.role}の${t.line}と${t.move}はすべて新しい${t.perf}の出番になります。${used ? `${t.script}の1人目で使っている${t.role}は削除できません。` : ''}</div>` : ''), '保存', async () => {
       const n = val('cn'), w = val('cw') || null;
-      if (badName(n)) { toast('役名に「」や：は使えません。先頭の○と＊も使えません。'); return false; }
-      if (D.chars.some(o => o !== c && o.name === n)) { toast('同じ役名があります。'); return false; }
-      if (!c) { ok(await sb.from('characters').insert({ group_id: D.g.id, name: n, performer_id: w, memo: val('cm') })); await log(`登場人物「${n}」を追加`); }
+      if (badName(n) || n === ALL) { toast(`${t.roleName}に「」や：は使えません。先頭の○と＊、「全員」も使えません。`); return false; }
+      if (D.chars.some(o => o !== c && o.name === n)) { toast(`同じ${t.roleName}があります。`); return false; }
+      if (!c) { ok(await sb.from('characters').insert({ group_id: D.g.id, name: n, performer_id: w, memo: val('cm') })); await log(`${t.roles}「${n}」を追加`); }
       else {
         ok(await sb.from('characters').update({ name: n, performer_id: w, memo: val('cm') }).eq('id', c.id));
-        if (c.name !== n && D.draft) { const q = c.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); D.draft = D.draft.replace(new RegExp('^([ \\t　]*)' + q + '(?=「)', 'gm'), (m, a) => a + n).replace(new RegExp('^([ \\t　]*[＊*][ \\t　]*)' + q + '(?=[ \\t　]*[：:])', 'gm'), (m, a) => a + n); saveDraft(); }
-        await log(c.name !== n ? `役名「${c.name}」を「${n}」に変更` : `登場人物「${n}」を編集`);
+        if (c.name !== n && D.draft) { D.draft = renameInDraft(D.draft, c.name, n); saveDraft(); }
+        await log(c.name !== n ? `${t.roleName}「${c.name}」を「${n}」に変更` : `${t.roles}「${n}」を編集`);
       }
       await reload();
     }, c && !used ? btn('delchar', '削除', 'bad', `data-id="${c.id}"`) : ''); return 'keep';
   },
-  delchar(d) { const c = D.chars.find(c => c.id === d.id); close(); run(async () => { ok(await sb.from('characters').delete().eq('id', c.id)); await log(`登場人物「${c.name}」を削除`); await reload(); render(); }); return 'keep'; },
+  delchar(d) { const c = D.chars.find(c => c.id === d.id); close(); run(async () => { ok(await sb.from('characters').delete().eq('id', c.id)); await log(`${T().roles}「${c.name}」を削除`); await reload(); render(); }); return 'keep'; },
   scene(d) {
     if (!canEdit()) return 'keep'; const s = D.scenes.find(s => s.id === d.s);
-    open(s ? 'シーン設定' : 'シーンを追加', input('n', 'シーン名', s?.name || '', 'required maxlength="40"') + area('p', 'シーン全体への指示（全員に表示）', s?.direction || '', 'maxlength="2000"') + pick('pc', s?.direction_color), '保存', async () => {
+    const sn = T().scene;
+    open(s ? sn + 'の設定' : sn + 'を追加', input('n', sn + '名', s?.name || '', 'required maxlength="40"') + area('p', sn + '全体への指示（全員に表示）', s?.direction || '', 'maxlength="2000"') + pick('pc', s?.direction_color), '保存', async () => {
       if (!val('n')) return false; const v = { name: val('n'), direction: val('p'), direction_color: picked('pc') };
-      if (s) { ok(await sb.from('scenes').update(v).eq('id', s.id)); await log('シーン「' + v.name + '」を編集'); }
-      else { ok(await sb.from('scenes').insert({ ...v, group_id: D.g.id, position: nextPos(D.scenes) })); await log('シーン「' + v.name + '」を追加'); }
+      if (s) { ok(await sb.from('scenes').update(v).eq('id', s.id)); await log(sn + '「' + v.name + '」を編集'); }
+      else { ok(await sb.from('scenes').insert({ ...v, group_id: D.g.id, position: nextPos(D.scenes) })); await log(sn + '「' + v.name + '」を追加'); }
       await reload();
     }, s && D.scenes.length > 1 ? btn('delscene', '削除', 'bad', `data-s="${s.id}"`) : ''); return 'keep';
   },
-  delscene(d) { const s = D.scenes.find(s => s.id === d.s); close(); run(async () => { ok(await sb.from('scenes').delete().eq('id', s.id)); await log('シーン「' + s.name + '」を削除'); await reload(); render(); }); return 'keep'; },
+  delscene(d) { const s = D.scenes.find(s => s.id === d.s); close(); run(async () => { ok(await sb.from('scenes').delete().eq('id', s.id)); await log(T().scene + '「' + s.name + '」を削除'); await reload(); render(); }); return 'keep'; },
   item(d) {
-    if (!canEdit()) return 'keep'; const s = D.scenes.find(s => s.id === d.s), x = s.items.find(x => x.id === d.id), type = x?.kind || d.t, n = type === 'line' ? 'セリフ' : '動き', c0 = x && charOf(x);
-    open(n + (x ? 'を編集' : 'を追加'), input('ch', '役名', c0?.name || '', 'maxlength="20" list="rl"') + `<datalist id="rl">${roles().map(n => `<option value="${esc(n)}">`).join('')}</datalist><div class="sub" id="chw">演者：${esc(c0 ? perfName(c0) : '演者なし')}（演者は「登場人物」で変えられます）</div>`
-      + area('tx', type === 'line' ? 'セリフ本文' : '動き・立ち位置', x?.body || '', 'maxlength="2000"') + input('sec', '尺（秒）', x?.seconds ?? 5, 'type="number" min="0" max="3600" inputmode="numeric" required')
+    if (!canEdit()) return 'keep'; const t = T(), s = D.scenes.find(s => s.id === d.s), x = s.items.find(x => x.id === d.id), type = x?.kind || d.t, n = type === 'line' ? t.line : t.move, c0 = x ? castText(x) : '';
+    open(n + (x ? 'を編集' : 'を追加'), input('ch', `${t.roleName}（2人以上は＆でつなぐ）`, c0, 'maxlength="80" autocomplete="off"') + `<div class="row">${[...roles(), ALL].map(r => btn('castpick', esc(r), '', `data-r="${esc(r)}"`)).join('')}</div><div class="sub" id="chw">${castInfo(c0)}</div>`
+      + area('tx', type === 'line' ? t.lineBody : t.moveBody, x?.body || '', 'maxlength="2000"') + input('sec', '尺（秒）', x?.seconds ?? 5, 'type="number" min="0" max="3600" inputmode="numeric" required')
       + `<label style="flex-direction:row;align-items:center"><input type="checkbox" id="sim" ${x?.simultaneous ? 'checked' : ''}> 直前の項目と同時に始める</label>` + area('p', 'この箇所の指示（全員に表示）', x?.direction || '', 'maxlength="2000"') + pick('pc', x?.direction_color), '保存', async () => {
-        if (!val('tx')) { toast('本文を入力してください。'); return false; } const cn = val('ch'); if (cn && badName(cn)) { toast('役名に「」や：は使えません。'); return false; }
-        const v = { kind: type, character_id: cn ? await ensureChar(cn) : null, body: val('tx'), seconds: clampSec(val('sec')), simultaneous: $('sim').checked, direction: val('p'), direction_color: picked('pc') };
+        if (!val('tx')) { toast('本文を入力してください。'); return false; } const cn = val('ch'); if (cn && !okRole(cn)) { toast(`${t.roleName}に「」や：は使えません。「全員」はほかの名前とつなげられません。`); return false; }
+        for (const r of castNames([cn])) await ensureChar(r);
+        const v = { kind: type, ...castFields(cn), body: val('tx'), seconds: clampSec(val('sec')), simultaneous: $('sim').checked, direction: val('p'), direction_color: picked('pc') };
         if (x) ok(await sb.from('script_items').update(v).eq('id', x.id)); else ok(await sb.from('script_items').insert({ ...v, group_id: D.g.id, scene_id: s.id, position: nextPos(s.items) }));
         await log(`${s.name}：${n}「${v.body.slice(0, 20)}」を${x ? '編集' : '追加'}`); await reload();
       }, x ? btn('delitem', '削除', 'bad', `data-s="${s.id}" data-id="${x.id}"`) : ''); return 'keep';
+  },
+  castpick(d) {
+    const el = $('ch'); if (!el) return 'keep'; let p = splitRole(el.value).filter(r => r !== ALL);
+    if (d.r === ALL) p = el.value.trim() === ALL ? [] : [ALL]; else p = p.includes(d.r) ? p.filter(r => r !== d.r) : [...p, d.r];
+    el.value = p.join('＆'); el.dispatchEvent(new Event('input', { bubbles: true })); return 'keep';
   },
   delitem(d) { const s = D.scenes.find(s => s.id === d.s), x = s.items.find(x => x.id === d.id); close(); run(async () => { ok(await sb.from('script_items').delete().eq('id', x.id)); await log(`${s.name}：「${x.body.slice(0, 20)}」を削除`); await reload(); render(); }); return 'keep'; },
   up(d) { shift(d, -1); return 'keep'; }, down(d) { shift(d, 1); return 'keep'; },
@@ -811,11 +917,11 @@ function render() {
   document.body.classList.toggle('mine', V.view === 'work' && V.tab === 'mine');
   document.body.classList.toggle('wide', V.view === 'write');
   const t = $('tabs'); t.hidden = V.view !== 'work';
-  t.innerHTML = [['script', '全体の台本'], ['mine', '自分の出番'], ['chars', '登場人物'], ['members', 'メンバー'], ['log', '履歴']].map(([k, n]) => btn('tab', n, '', `data-id="${k}" aria-current="${V.tab === k}"`)).join('');
+  t.innerHTML = [['script', T().all], ['mine', '自分の出番'], ['chars', T().roles], ['members', 'メンバー'], ['log', '履歴']].map(([k, n]) => btn('tab', n, '', `data-id="${k}" aria-current="${V.tab === k}"`)).join('');
 }
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-a]'); if (!el) return; const a = el.dataset.a; if (!A[a]) return;
-  if (V.demo && ['copyinv', 'bulk', 'item', 'scene', 'char', 'write', 'perm', 'kick', 'leave', 'up', 'down', 'delitem', 'delscene', 'delchar'].includes(a)) { toast('サンプルでは編集できません。自分の作品を作って試してください。'); return; }
+  if (V.demo && ['copyinv', 'gset', 'bulk', 'item', 'scene', 'char', 'write', 'perm', 'kick', 'leave', 'up', 'down', 'delitem', 'delscene', 'delchar'].includes(a)) { toast('サンプルでは編集できません。自分の作品を作って試してください。'); return; }
   if (['kick', 'leave', 'delitem', 'delscene', 'delchar'].includes(a) && !confirmTwice(el)) return;
   if (A[a](el.dataset, el) !== 'keep') render();
 });
@@ -840,7 +946,7 @@ $('app').addEventListener('submit', e => {
   }).finally(() => { if (b) b.disabled = false; });
 });
 document.addEventListener('input', e => {
-  if (e.target.id === 'ch' && $('chw')) { const c = D.chars.find(c => c.name === e.target.value.trim()); $('chw').textContent = `演者：${c ? perfName(c) : '演者なし'}（演者は「登場人物」で変えられます）`; }
+  if (e.target.id === 'ch' && $('chw')) $('chw').innerHTML = castInfo(e.target.value);
   if (e.target.id === 'wt') { D.draft = e.target.value; saveDraft(); status(); }
 });
 $('app').addEventListener('keydown', e => { if (e.target.id === 'role' && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); A.addrole(); } });
